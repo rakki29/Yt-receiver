@@ -9,8 +9,6 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import android.util.Log
 import fi.iki.elonen.NanoHTTPD
 import java.io.ByteArrayOutputStream
@@ -42,7 +40,6 @@ class DialHttpServer(
   companion object {
     private const val TAG = "DialHttpServer"
     const val DEFAULT_PORT = 8008
-    private const val TASK_WAKE_DELAY_MS = 180L
 
     private val VIDEO_ID_EXACT_REGEX = Regex("^[A-Za-z0-9_-]{11}$")
     private val VIDEO_ID_PARAM_REGEX =
@@ -82,8 +79,9 @@ class DialHttpServer(
     }
 
     /**
-     * Builds the YouTube launch Intent using FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_CLEAR_TOP |
-     * FLAG_ACTIVITY_SINGLE_TOP so existing tasks cleanly reload the new video ID URI and extras.
+     * Builds the YouTube launch Intent using FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_REORDER_TO_FRONT |
+     * FLAG_ACTIVITY_SINGLE_TOP so existing background tasks come cleanly to the foreground without
+     * clearing or disrupting the active YouTube session.
      */
     fun buildYouTubeLaunchIntent(
       context: Context,
@@ -92,7 +90,7 @@ class DialHttpServer(
       val resolvedPackage = findInstalledYouTubePackage(context)
       val flags =
         Intent.FLAG_ACTIVITY_NEW_TASK or
-          Intent.FLAG_ACTIVITY_CLEAR_TOP or
+          Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
           Intent.FLAG_ACTIVITY_SINGLE_TOP
 
       val intent =
@@ -142,13 +140,9 @@ class DialHttpServer(
     }
 
     /**
-     * Forces YouTube to the foreground whether cold-starting or minimized in the background:
-     * 1) If a YouTube package is installed and a video/pairing payload is present, first wakes any
-     *    existing background YouTube task to the front via its launcher Intent
-     *    (FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_REORDER_TO_FRONT | FLAG_ACTIVITY_SINGLE_TOP)
-     *    plus ActivityManager.moveTaskToFront when permitted.
-     * 2) Dispatches the video Intent (FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_CLEAR_TOP |
-     *    FLAG_ACTIVITY_SINGLE_TOP) directly from an Activity context or via a fresh PendingIntent.
+     * Launches YouTube (or brings an existing backgrounded YouTube task cleanly to the foreground)
+     * in a single step using FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_REORDER_TO_FRONT |
+     * FLAG_ACTIVITY_SINGLE_TOP plus ActivityManager task reordering when permitted.
      */
     fun launchYouTubeToForeground(
       context: Context,
@@ -159,42 +153,6 @@ class DialHttpServer(
 
       if (resolvedPackage != null) {
         tryMovePackageTaskToFront(context, resolvedPackage)
-      }
-
-      val hasPayload = !request.videoId.isNullOrBlank() || !request.pairingCode.isNullOrBlank()
-      val wakeLauncherIntent =
-        if (hasPayload && resolvedPackage != null) {
-          (context.packageManager.getLeanbackLaunchIntentForPackage(resolvedPackage)
-              ?: context.packageManager.getLaunchIntentForPackage(resolvedPackage))
-            ?.apply {
-              addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or
-                  Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
-                  Intent.FLAG_ACTIVITY_SINGLE_TOP,
-              )
-            }
-        } else {
-          null
-        }
-
-      if (wakeLauncherIntent != null) {
-        val woke = dispatchIntent(context, wakeLauncherIntent)
-        if (!woke) {
-          return false
-        }
-        val handler = Handler(Looper.getMainLooper())
-        handler.postDelayed(
-          {
-            if (dispatchIntent(context, youtubeIntent)) {
-              ReceiverTelemetry.recordCastLaunch(
-                targetLabel,
-                "Foreground switch -> $resolvedPackage",
-              )
-            }
-          },
-          TASK_WAKE_DELAY_MS,
-        )
-        return true
       }
 
       val dispatched = dispatchIntent(context, youtubeIntent)
