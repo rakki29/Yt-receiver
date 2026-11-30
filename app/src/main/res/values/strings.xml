@@ -21,4 +21,10 @@
     <string name="notification_title">Linkradar Receiver Active</string>
     <string name="notification_text_template">Listening on %1$s:8008 for YouTube cast requests</string>
     <string name="notification_action_stop">Stop Receiver</string>
+    <string name="heads_up_channel_name">Incoming Cast Shortcut</string>
+    <string name="heads_up_channel_description">High-priority shortcut notification when background launch is restricted by the OS</string>
+    <string name="heads_up_title">YouTube Cast Ready</string>
+    <string name="heads_up_text_video">Select to open YouTube video (%1$s) now</string>
+    <string name="heads_up_text_generic">Select to open YouTube on your TV</string>
+    <string name="heads_up_action_open">Open YouTube</string>
 </resources>

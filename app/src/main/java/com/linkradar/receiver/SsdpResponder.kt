@@ -97,6 +97,36 @@ class SsdpResponder(
     closeSocketSafely()
   }
 
+  fun refreshNetworkBinding(scope: CoroutineScope) {
+    if (!running.get()) return
+    scope.launch(Dispatchers.IO) {
+      try {
+        val activeSocket = socket
+        if (activeSocket == null || activeSocket.isClosed) {
+          stop()
+          start(scope)
+          return@launch
+        }
+        val group = InetAddress.getByName(SSDP_MULTICAST_ADDRESS)
+        val groupSocketAddr = InetSocketAddress(group, SSDP_PORT)
+        val preferred = NetworkUtils.findActiveNetworkInterfaceAndIp(context)?.first ?: return@launch
+        if (primaryInterface?.name != preferred.name) {
+          primaryInterface = preferred
+          runCatching { activeSocket.networkInterface = preferred }
+        }
+        if (joinedInterfaces.none { it.name == preferred.name }) {
+          runCatching {
+            activeSocket.joinGroup(groupSocketAddr, preferred)
+            joinedInterfaces.add(preferred)
+          }
+        }
+        sendNotifyAnnouncement(nts = "ssdp:alive")
+      } catch (e: Exception) {
+        Log.w(TAG, "refreshNetworkBinding warning: ${e.message}")
+      }
+    }
+  }
+
   private fun openMulticastSocket() {
     val group = InetAddress.getByName(SSDP_MULTICAST_ADDRESS)
     val groupSocketAddr = InetSocketAddress(group, SSDP_PORT)

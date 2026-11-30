@@ -1,5 +1,6 @@
 package com.linkradar.receiver
 
+import android.app.ActivityOptions
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,14 +10,23 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.net.Uri
+import android.graphics.PixelFormat
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.provider.Settings
 import android.util.Log
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.example.R
@@ -27,27 +37,26 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 
 /**
- * Foreground Service keeping the Wi-Fi MulticastLock active while running the SSDP responder
- * (UDP :1900) and DIAL HTTP server (TCP :8008) on background threads.
+ * Persistent Foreground Service keeping the Wi-Fi MulticastLock and WakeLock active while running
+ * the SSDP responder (UDP :1900) and DIAL HTTP server (TCP :8008) on background threads.
+ *
+ * Uses SYSTEM_ALERT_WINDOW + transparent YouTubeLaunchBridgeActivity + Android 14+
+ * ActivityOptions to launch YouTube into the foreground even when Linkradar Receiver is minimized,
+ * falling back to an IMPORTANCE_HIGH heads-up notification if blocked by OS policy.
  */
 class CastBackgroundService : Service() {
 
   companion object {
     private const val TAG = "CastBackgroundService"
     private const val NOTIFICATION_ID = 1001
+    private const val HEADS_UP_NOTIFICATION_ID = 1002
     private const val CHANNEL_ID = "linkradar_cast_channel"
+    private const val HEADS_UP_CHANNEL_ID = "linkradar_cast_heads_up"
+    private const val OVERLAY_HOLD_MS = 1400L
+    private const val BRIDGE_VERIFY_DELAY_MS = 900L
 
     const val ACTION_START = "com.linkradar.receiver.action.START"
     const val ACTION_STOP = "com.linkradar.receiver.action.STOP"
-
-    private val YOUTUBE_TV_PACKAGES =
-      listOf(
-        "com.google.android.youtube.tv",
-        "com.google.android.youtube",
-        "com.teamsmart.videomanager.tv",
-        "com.liskovsoft.smarttubetv.beta",
-        "com.liskovsoft.smarttubetv",
-      )
   }
 
   private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -57,13 +66,14 @@ class CastBackgroundService : Service() {
   private var wakeLock: PowerManager.WakeLock? = null
   private var ssdpResponder: SsdpResponder? = null
   private var dialHttpServer: DialHttpServer? = null
+  private var networkCallback: ConnectivityManager.NetworkCallback? = null
   private var isStarted = false
 
   override fun onBind(intent: Intent?): IBinder? = null
 
   override fun onCreate() {
     super.onCreate()
-    createNotificationChannel()
+    createNotificationChannels()
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -79,6 +89,7 @@ class CastBackgroundService : Service() {
       isStarted = true
       acquireMulticastAndWakeLocks()
       startReceiverServers(localIp)
+      registerNetworkCallback()
     }
 
     return START_STICKY
@@ -86,6 +97,8 @@ class CastBackgroundService : Service() {
 
   override fun onDestroy() {
     isStarted = false
+    unregisterNetworkCallback()
+
     try {
       ssdpResponder?.stop()
     } catch (e: Exception) {
@@ -115,6 +128,11 @@ class CastBackgroundService : Service() {
         0
       }
     ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
+  }
+
+  private fun refreshNotification(localIp: String) {
+    val manager = getSystemService(NotificationManager::class.java) ?: return
+    manager.notify(NOTIFICATION_ID, buildNotification(localIp))
   }
 
   private fun acquireMulticastAndWakeLocks() {
@@ -212,100 +230,291 @@ class CastBackgroundService : Service() {
     ssdpResponder = responder
   }
 
-  private fun launchYouTubeInForeground(request: YouTubeDialLaunchRequest) {
-    val resolvedPackage = findInstalledYouTubePackage()
-    val targetLabel = request.videoId ?: request.pairingCode ?: "YouTube App"
+  private fun registerNetworkCallback() {
+    val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+    val request =
+      NetworkRequest.Builder()
+        .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+        .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+        .build()
 
-    val launchIntent =
-      when {
-        request.videoId != null -> {
-          val watchUrl =
-            buildString {
-              append("https://www.youtube.com/watch?v=").append(request.videoId)
-              if (request.startSeconds > 0) {
-                append("&t=").append(request.startSeconds).append("s")
-              }
-            }
-          Intent(Intent.ACTION_VIEW, Uri.parse(watchUrl)).apply {
-            if (resolvedPackage != null) {
-              setPackage(resolvedPackage)
-            }
-            putExtra(Intent.EXTRA_TEXT, watchUrl)
-          }
+    val callback =
+      object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+          handleNetworkUpdate()
         }
 
-        request.pairingCode != null -> {
-          val pairingUri =
-            Uri.parse("https://www.youtube.com/tv?pairingCode=${Uri.encode(request.pairingCode)}")
-          Intent(Intent.ACTION_VIEW, pairingUri).apply {
-            if (resolvedPackage != null) {
-              setPackage(resolvedPackage)
-            }
-            putExtra("pairingCode", request.pairingCode)
-          }
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+          handleNetworkUpdate()
         }
-
-        else -> {
-          val launchByPkg =
-            resolvedPackage?.let { pkg ->
-              packageManager.getLeanbackLaunchIntentForPackage(pkg)
-                ?: packageManager.getLaunchIntentForPackage(pkg)
-            }
-          launchByPkg ?: Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com"))
-        }
-      }.apply {
-        addFlags(
-          Intent.FLAG_ACTIVITY_NEW_TASK or
-            Intent.FLAG_ACTIVITY_CLEAR_TOP or
-            Intent.FLAG_ACTIVITY_SINGLE_TOP,
-        )
       }
 
     try {
-      startActivity(launchIntent)
+      cm.registerNetworkCallback(request, callback)
+      networkCallback = callback
+    } catch (e: Exception) {
+      Log.w(TAG, "Failed to register NetworkCallback", e)
+    }
+  }
+
+  private fun unregisterNetworkCallback() {
+    val callback = networkCallback ?: return
+    networkCallback = null
+    try {
+      val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+      cm?.unregisterNetworkCallback(callback)
+    } catch (_: Exception) {
+    }
+  }
+
+  private fun handleNetworkUpdate() {
+    val updatedIp = NetworkUtils.resolveLocalIpv4Address(applicationContext)
+    ReceiverTelemetry.updateLocalIp(updatedIp)
+    refreshNotification(updatedIp)
+    ssdpResponder?.refreshNetworkBinding(serviceScope)
+  }
+
+  private fun launchYouTubeInForeground(request: YouTubeDialLaunchRequest) {
+    val targetLabel = request.videoId ?: request.pairingCode ?: "YouTube App"
+    val hasOverlayPermission =
+      Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)
+
+    // Briefly attach a 1x1 invisible overlay window when SYSTEM_ALERT_WINDOW is granted so
+    // OEM Android TV firmwares recognize an active visible window during background launch.
+    if (hasOverlayPermission) {
+      pulseInvisibleOverlayWindow()
+    }
+
+    val token = LaunchBridgeTracker.createToken()
+    val bridgeIntent = YouTubeLaunchBridgeActivity.createBridgeIntent(this, request, token)
+
+    val launched = tryStartViaBridge(bridgeIntent)
+    if (!launched) {
+      LaunchBridgeTracker.consumeIfStillPending(token)
+      // Fallback: attempt direct YouTube launch, and always post heads-up notification if blocked
+      val directSuccess = tryDirectYouTubeLaunch(request, targetLabel)
+      if (!directSuccess) {
+        postHeadsUpLaunchNotification(request)
+      }
+      return
+    }
+
+    // Verify the bridge Activity actually came to the foreground; Android 14+ may drop BAL silently.
+    mainHandler.postDelayed(
+      {
+        if (LaunchBridgeTracker.consumeIfStillPending(token)) {
+          ReceiverTelemetry.appendLog(
+            "DIAL",
+            "OS suppressed background launch for '$targetLabel'; posting heads-up shortcut",
+            isError = true,
+          )
+          postHeadsUpLaunchNotification(request)
+        }
+      },
+      BRIDGE_VERIFY_DELAY_MS,
+    )
+  }
+
+  private fun tryStartViaBridge(bridgeIntent: Intent): Boolean {
+    return try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        val pendingIntent =
+          PendingIntent.getActivity(
+            this,
+            System.currentTimeMillis().toInt(),
+            bridgeIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+          )
+        val options =
+          ActivityOptions.makeBasic()
+            .setPendingIntentBackgroundActivityStartMode(
+              ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED,
+            )
+        pendingIntent.send(options.toBundle())
+      } else {
+        startActivity(bridgeIntent)
+      }
+      true
+    } catch (e: PendingIntent.CanceledException) {
+      Log.w(TAG, "Bridge PendingIntent canceled, trying direct startActivity", e)
+      runCatching { startActivity(bridgeIntent) }.isSuccess
+    } catch (e: SecurityException) {
+      Log.w(TAG, "Bridge startActivity blocked by BAL policy", e)
+      false
+    } catch (e: Exception) {
+      Log.w(TAG, "Bridge launch error: ${e.message}")
+      false
+    }
+  }
+
+  private fun tryDirectYouTubeLaunch(
+    request: YouTubeDialLaunchRequest,
+    targetLabel: String,
+  ): Boolean {
+    val (youtubeIntent, resolvedPackage) =
+      YouTubeLaunchHelper.buildYouTubeLaunchIntent(
+        context = this,
+        videoId = request.videoId,
+        pairingCode = request.pairingCode,
+        startSeconds = request.startSeconds,
+      )
+
+    return try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        val pendingIntent =
+          PendingIntent.getActivity(
+            this,
+            (System.currentTimeMillis() + 1).toInt(),
+            youtubeIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+          )
+        val options =
+          ActivityOptions.makeBasic()
+            .setPendingIntentBackgroundActivityStartMode(
+              ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED,
+            )
+        pendingIntent.send(options.toBundle())
+      } else {
+        startActivity(youtubeIntent)
+      }
       val pkgLabel = resolvedPackage ?: "default handler"
-      ReceiverTelemetry.recordCastLaunch(targetLabel, "Launched via $pkgLabel")
+      ReceiverTelemetry.recordCastLaunch(targetLabel, "Direct launch -> $pkgLabel")
+      true
     } catch (e: ActivityNotFoundException) {
       Log.w(TAG, "No activity available to handle YouTube intent", e)
       ReceiverTelemetry.recordCastLaunch(targetLabel, "No YouTube player installed on device")
+      false
     } catch (e: SecurityException) {
-      Log.e(TAG, "Background activity launch blocked by OS policy", e)
-      ReceiverTelemetry.recordCastLaunch(
-        targetLabel,
-        "Launch blocked — grant Overlay permission via Settings or ADB",
+      Log.w(TAG, "Direct background launch blocked by OS policy", e)
+      false
+    } catch (e: Exception) {
+      Log.w(TAG, "Direct launch error: ${e.message}")
+      false
+    }
+  }
+
+  private fun pulseInvisibleOverlayWindow() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
+      return
+    }
+    try {
+      val windowManager = getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return
+      val overlayView = View(applicationContext)
+      val windowType =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+          @Suppress("DEPRECATION")
+          WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+      val params =
+        WindowManager.LayoutParams(
+            1,
+            1,
+            windowType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+              WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+              WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+              WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT,
+          )
+          .apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 0
+            y = 0
+          }
+
+      windowManager.addView(overlayView, params)
+      mainHandler.postDelayed(
+        {
+          runCatching {
+            if (overlayView.isAttachedToWindow) {
+              windowManager.removeViewImmediate(overlayView)
+            }
+          }
+        },
+        OVERLAY_HOLD_MS,
       )
     } catch (e: Exception) {
-      Log.e(TAG, "Unexpected error launching YouTube", e)
-      ReceiverTelemetry.appendLog("DIAL", "Launch error: ${e.message}", isError = true)
+      Log.w(TAG, "Transient overlay window skipped: ${e.message}")
     }
   }
 
-  private fun findInstalledYouTubePackage(): String? {
-    val pm = packageManager
-    for (pkg in YOUTUBE_TV_PACKAGES) {
-      val probe = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
-      probe.setPackage(pkg)
-      if (probe.resolveActivity(pm) != null ||
-        pm.getLeanbackLaunchIntentForPackage(pkg) != null ||
-        pm.getLaunchIntentForPackage(pkg) != null
-      ) {
-        return pkg
+  private fun postHeadsUpLaunchNotification(request: YouTubeDialLaunchRequest) {
+    val (youtubeIntent, _) =
+      YouTubeLaunchHelper.buildYouTubeLaunchIntent(
+        context = this,
+        videoId = request.videoId,
+        pairingCode = request.pairingCode,
+        startSeconds = request.startSeconds,
+      )
+
+    val launchPendingIntent =
+      PendingIntent.getActivity(
+        this,
+        System.currentTimeMillis().toInt(),
+        youtubeIntent,
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+      )
+
+    val contentText =
+      if (!request.videoId.isNullOrBlank()) {
+        getString(R.string.heads_up_text_video, request.videoId)
+      } else {
+        getString(R.string.heads_up_text_generic)
       }
-    }
-    return null
+
+    val notification =
+      NotificationCompat.Builder(this, HEADS_UP_CHANNEL_ID)
+        .setSmallIcon(R.mipmap.ic_launcher)
+        .setContentTitle(getString(R.string.heads_up_title))
+        .setContentText(contentText)
+        .setPriority(NotificationCompat.PRIORITY_HIGH)
+        .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
+        .setDefaults(NotificationCompat.DEFAULT_ALL)
+        .setAutoCancel(true)
+        .setContentIntent(launchPendingIntent)
+        .addAction(
+          android.R.drawable.ic_media_play,
+          getString(R.string.heads_up_action_open),
+          launchPendingIntent,
+        )
+        .build()
+
+    val manager = getSystemService(NotificationManager::class.java) ?: return
+    manager.notify(HEADS_UP_NOTIFICATION_ID, notification)
+    ReceiverTelemetry.recordCastLaunch(
+      request.videoId ?: request.pairingCode ?: "YouTube App",
+      "Posted high-priority shortcut notification",
+    )
   }
 
-  private fun createNotificationChannel() {
+  private fun createNotificationChannels() {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-      val channel =
+      val manager = getSystemService(NotificationManager::class.java) ?: return
+
+      val serviceChannel =
         NotificationChannel(
             CHANNEL_ID,
             getString(R.string.notification_channel_name),
             NotificationManager.IMPORTANCE_LOW,
           )
           .apply { description = getString(R.string.notification_channel_description) }
-      val manager = getSystemService(NotificationManager::class.java)
-      manager?.createNotificationChannel(channel)
+
+      val headsUpChannel =
+        NotificationChannel(
+            HEADS_UP_CHANNEL_ID,
+            getString(R.string.heads_up_channel_name),
+            NotificationManager.IMPORTANCE_HIGH,
+          )
+          .apply {
+            description = getString(R.string.heads_up_channel_description)
+            enableVibration(true)
+          }
+
+      manager.createNotificationChannel(serviceChannel)
+      manager.createNotificationChannel(headsUpChannel)
     }
   }
 
@@ -332,8 +541,11 @@ class CastBackgroundService : Service() {
       .setSmallIcon(R.mipmap.ic_launcher)
       .setContentTitle(getString(R.string.notification_title))
       .setContentText(getString(R.string.notification_text_template, localIp))
+      .setCategory(NotificationCompat.CATEGORY_SERVICE)
+      .setPriority(NotificationCompat.PRIORITY_LOW)
       .setOngoing(true)
       .setOnlyAlertOnce(true)
+      .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
       .setContentIntent(openAppIntent)
       .addAction(
         android.R.drawable.ic_media_pause,

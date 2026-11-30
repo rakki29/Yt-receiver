@@ -78,6 +78,14 @@ class DialHttpServer(
           newFixedLengthResponse(Response.Status.OK, "application/json", json)
         }
 
+        method == Method.OPTIONS -> {
+          newFixedLengthResponse(Response.Status.OK, "text/plain", "").apply {
+            addHeader("Access-Control-Allow-Origin", "*")
+            addHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, HEAD, OPTIONS")
+            addHeader("Access-Control-Allow-Headers", "Content-Type, Authorization")
+          }
+        }
+
         else -> {
           newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "Not Found: $uri")
         }
