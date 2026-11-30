@@ -43,7 +43,7 @@ object LaunchBridgeTracker {
 class YouTubeLaunchBridgeActivity : Activity() {
 
   companion object {
-    private const val FINISH_TIMEOUT_MS = 500L
+    private const val FINISH_TIMEOUT_MS = 900L
     const val EXTRA_VIDEO_ID = "extra_video_id"
     const val EXTRA_PAIRING_CODE = "extra_pairing_code"
     const val EXTRA_START_SECONDS = "extra_start_seconds"
