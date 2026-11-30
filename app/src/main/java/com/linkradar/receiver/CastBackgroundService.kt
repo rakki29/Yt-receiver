@@ -53,6 +53,7 @@ class CastBackgroundService : Service() {
     private const val HEADS_UP_CHANNEL_ID = "linkradar_cast_heads_up"
     private const val OVERLAY_HOLD_MS = 1400L
     private const val BRIDGE_VERIFY_DELAY_MS = 900L
+    private const val PAIRING_COALESCE_DELAY_MS = 120L
 
     const val ACTION_START = "com.linkradar.receiver.action.START"
     const val ACTION_STOP = "com.linkradar.receiver.action.STOP"
@@ -67,6 +68,10 @@ class CastBackgroundService : Service() {
   private var dialHttpServer: DialHttpServer? = null
   private var networkCallback: ConnectivityManager.NetworkCallback? = null
   private var isStarted = false
+  private var pendingLaunchRunnable: Runnable? = null
+  private var pendingWakeRequest: YouTubeDialLaunchRequest? = null
+  private var lastActiveLabel: String? = null
+  private var currentSessionStatusLine: String? = null
 
   override fun onBind(intent: Intent?): IBinder? = null
 
@@ -112,6 +117,11 @@ class CastBackgroundService : Service() {
     }
     dialHttpServer = null
 
+    mainHandler.removeCallbacksAndMessages(null)
+    pendingLaunchRunnable = null
+    pendingWakeRequest = null
+    lastActiveLabel = null
+    currentSessionStatusLine = null
     releaseLocks()
     serviceScope.cancel()
     ReceiverTelemetry.markServiceStopped()
@@ -119,7 +129,7 @@ class CastBackgroundService : Service() {
   }
 
   private fun promoteToForeground(localIp: String) {
-    val notification = buildNotification(localIp)
+    val notification = buildNotification(localIp, currentSessionStatusLine)
     val serviceType =
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
@@ -129,9 +139,10 @@ class CastBackgroundService : Service() {
     ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, serviceType)
   }
 
-  private fun refreshNotification(localIp: String) {
+  private fun refreshNotification(localIp: String, sessionStatusLine: String? = currentSessionStatusLine) {
+    currentSessionStatusLine = sessionStatusLine
     val manager = getSystemService(NotificationManager::class.java) ?: return
-    manager.notify(NOTIFICATION_ID, buildNotification(localIp))
+    manager.notify(NOTIFICATION_ID, buildNotification(localIp, sessionStatusLine))
   }
 
   private fun acquireMulticastAndWakeLocks() {
@@ -198,7 +209,7 @@ class CastBackgroundService : Service() {
         friendlyName = getString(R.string.app_name),
         localIpProvider = { NetworkUtils.resolveLocalIpv4Address(applicationContext) },
         onYouTubeCastRequest = { request ->
-          mainHandler.post { launchYouTubeInForeground(request) }
+          mainHandler.post { handleYouTubeCastEvent(request) }
         },
       )
 
@@ -271,6 +282,85 @@ class CastBackgroundService : Service() {
     ReceiverTelemetry.updateLocalIp(updatedIp)
     refreshNotification(updatedIp)
     ssdpResponder?.refreshNetworkBinding(serviceScope)
+  }
+
+  private fun handleYouTubeCastEvent(request: YouTubeDialLaunchRequest) {
+    val localIp = NetworkUtils.resolveLocalIpv4Address(applicationContext)
+
+    when (request.action) {
+      YouTubeDialAction.STOP -> {
+        pendingLaunchRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingLaunchRunnable = null
+        pendingWakeRequest = null
+        lastActiveLabel = null
+        getSystemService(NotificationManager::class.java)?.cancel(HEADS_UP_NOTIFICATION_ID)
+        refreshNotification(localIp, sessionStatusLine = null)
+        return
+      }
+
+      YouTubeDialAction.PAUSE -> {
+        pendingLaunchRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingLaunchRunnable = null
+        val label = request.videoId ?: lastActiveLabel ?: request.pairingCode ?: "YouTube"
+        lastActiveLabel = label
+        refreshNotification(
+          localIp,
+          sessionStatusLine = "Paused ($label) • Keeping phone paired ($localIp)",
+        )
+        ReceiverTelemetry.appendLog(
+          "DIAL",
+          "Paused in background ($label) — keeping DIAL pairing session active",
+        )
+        return
+      }
+
+      YouTubeDialAction.PLAY_OR_CAST,
+      YouTubeDialAction.RESUME_WAKE -> {
+        val label = request.videoId ?: lastActiveLabel ?: request.pairingCode ?: "YouTube"
+        lastActiveLabel = label
+        refreshNotification(
+          localIp,
+          sessionStatusLine = "Active cast ($label) • Listening on $localIp",
+        )
+
+        if (!request.videoId.isNullOrBlank()) {
+          // Cancel any queued pairing-only wake and promote immediately with the video ID.
+          val bufferedPairing = pendingWakeRequest?.pairingCode
+          pendingLaunchRunnable?.let { mainHandler.removeCallbacks(it) }
+          pendingLaunchRunnable = null
+          pendingWakeRequest = null
+
+          val mergedRequest =
+            if (request.pairingCode.isNullOrBlank() && !bufferedPairing.isNullOrBlank()) {
+              request.copy(pairingCode = bufferedPairing)
+            } else {
+              request
+            }
+          launchYouTubeInForeground(mergedRequest)
+          return
+        }
+
+        // Briefly coalesce bare pairing/wake POSTs in case a video ID arrives right behind it.
+        val mergedWake =
+          pendingWakeRequest?.let { previous ->
+            request.copy(
+              pairingCode = request.pairingCode ?: previous.pairingCode,
+              playlistId = request.playlistId ?: previous.playlistId,
+            )
+          } ?: request
+        pendingWakeRequest = mergedWake
+        pendingLaunchRunnable?.let { mainHandler.removeCallbacks(it) }
+        val wakeRunnable =
+          Runnable {
+            pendingLaunchRunnable = null
+            val toDispatch = pendingWakeRequest ?: mergedWake
+            pendingWakeRequest = null
+            launchYouTubeInForeground(toDispatch)
+          }
+        pendingLaunchRunnable = wakeRunnable
+        mainHandler.postDelayed(wakeRunnable, PAIRING_COALESCE_DELAY_MS)
+      }
+    }
   }
 
   private fun launchYouTubeInForeground(request: YouTubeDialLaunchRequest) {
@@ -464,7 +554,10 @@ class CastBackgroundService : Service() {
     }
   }
 
-  private fun buildNotification(localIp: String): Notification {
+  private fun buildNotification(
+    localIp: String,
+    sessionStatusLine: String? = null,
+  ): Notification {
     val openAppIntent =
       PendingIntent.getActivity(
         this,
@@ -483,10 +576,13 @@ class CastBackgroundService : Service() {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
 
+    val bodyText =
+      sessionStatusLine ?: getString(R.string.notification_text_template, localIp)
+
     return NotificationCompat.Builder(this, CHANNEL_ID)
       .setSmallIcon(R.mipmap.ic_launcher)
       .setContentTitle(getString(R.string.notification_title))
-      .setContentText(getString(R.string.notification_text_template, localIp))
+      .setContentText(bodyText)
       .setCategory(NotificationCompat.CATEGORY_SERVICE)
       .setPriority(NotificationCompat.PRIORITY_LOW)
       .setOngoing(true)

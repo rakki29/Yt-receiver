@@ -46,6 +46,7 @@ class YouTubeLaunchBridgeActivity : Activity() {
     private const val FINISH_TIMEOUT_MS = 900L
     const val EXTRA_VIDEO_ID = "extra_video_id"
     const val EXTRA_PAIRING_CODE = "extra_pairing_code"
+    const val EXTRA_PLAYLIST_ID = "extra_playlist_id"
     const val EXTRA_START_SECONDS = "extra_start_seconds"
     const val EXTRA_LAUNCH_TOKEN = "extra_launch_token"
 
@@ -57,6 +58,7 @@ class YouTubeLaunchBridgeActivity : Activity() {
       return Intent(context, YouTubeLaunchBridgeActivity::class.java).apply {
         putExtra(EXTRA_VIDEO_ID, request.videoId)
         putExtra(EXTRA_PAIRING_CODE, request.pairingCode)
+        putExtra(EXTRA_PLAYLIST_ID, request.playlistId)
         putExtra(EXTRA_START_SECONDS, request.startSeconds)
         putExtra(EXTRA_LAUNCH_TOKEN, token)
         addFlags(
@@ -104,6 +106,7 @@ class YouTubeLaunchBridgeActivity : Activity() {
       YouTubeDialLaunchRequest(
         videoId = incoming?.getStringExtra(EXTRA_VIDEO_ID),
         pairingCode = incoming?.getStringExtra(EXTRA_PAIRING_CODE),
+        playlistId = incoming?.getStringExtra(EXTRA_PLAYLIST_ID),
         startSeconds = incoming?.getIntExtra(EXTRA_START_SECONDS, 0) ?: 0,
       )
 

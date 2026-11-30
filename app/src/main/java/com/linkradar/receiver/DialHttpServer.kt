@@ -14,12 +14,23 @@ import fi.iki.elonen.NanoHTTPD
 import java.io.ByteArrayOutputStream
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+
+enum class YouTubeDialAction {
+  PLAY_OR_CAST,
+  PAUSE,
+  RESUME_WAKE,
+  STOP,
+}
 
 data class YouTubeDialLaunchRequest(
   val videoId: String? = null,
   val pairingCode: String? = null,
+  val playlistId: String? = null,
   val startSeconds: Int = 0,
+  val action: YouTubeDialAction = YouTubeDialAction.PLAY_OR_CAST,
   val rawPayload: String = "",
 )
 
@@ -61,6 +72,13 @@ class DialHttpServer(
         "com.liskovsoft.smarttubetv.beta",
         "com.liskovsoft.smarttubetv",
       )
+
+    private val PLAYLIST_ID_REGEX =
+      Regex("""(?:^|[?&\s,"'])(?:list|playlistId|playlist_id)[=:"'\s]+([A-Za-z0-9_-]{4,64})""")
+    private val PAUSE_HINT_REGEX =
+      Regex("""(?:^|[?&\s,"'{])(?:cmd|command|action|state|event)[=:"'\s]+(?:pause|paused)(?:$|[&,\s"'}])""", RegexOption.IGNORE_CASE)
+    private val PLAY_HINT_REGEX =
+      Regex("""(?:^|[?&\s,"'{])(?:cmd|command|action|state|event)[=:"'\s]+(?:play|playing|resume)(?:$|[&,\s"'}])""", RegexOption.IGNORE_CASE)
 
     /**
      * Resolves the official TV system launcher intent for [targetPackage] using the exact APIs
@@ -110,7 +128,8 @@ class DialHttpServer(
      * (ACTION_MAIN + CATEGORY_LEANBACK_LAUNCHER / getLaunchIntentForPackage) and attaches the
      * incoming video ID or pairing payload along with FLAG_ACTIVITY_NEW_TASK |
      * FLAG_ACTIVITY_REORDER_TO_FRONT | FLAG_ACTIVITY_SINGLE_TOP so minimized YouTube tasks wake
-     * immediately to the foreground like the hardware YouTube remote button.
+     * immediately to the foreground like the hardware YouTube remote button without breaking
+     * the existing account or Lounge pairing session.
      */
     fun buildYouTubeLaunchIntent(
       context: Context,
@@ -126,6 +145,9 @@ class DialHttpServer(
         if (!request.videoId.isNullOrBlank()) {
           buildString {
             append("https://www.youtube.com/watch?v=").append(request.videoId)
+            if (!request.playlistId.isNullOrBlank()) {
+              append("&list=").append(Uri.encode(request.playlistId))
+            }
             if (request.startSeconds > 0) {
               append("&t=").append(request.startSeconds).append("s")
             }
@@ -154,6 +176,9 @@ class DialHttpServer(
             } else if (pairingUrl != null) {
               data = Uri.parse(pairingUrl)
             }
+            if (!request.playlistId.isNullOrBlank()) {
+              putExtra("list", request.playlistId)
+            }
             if (!request.pairingCode.isNullOrBlank()) {
               putExtra("pairingCode", request.pairingCode)
             }
@@ -167,6 +192,9 @@ class DialHttpServer(
             if (watchUrl != null) {
               putExtra(Intent.EXTRA_TEXT, watchUrl)
               putExtra("v", request.videoId)
+            }
+            if (!request.playlistId.isNullOrBlank()) {
+              putExtra("list", request.playlistId)
             }
             if (!request.pairingCode.isNullOrBlank()) {
               putExtra("pairingCode", request.pairingCode)
@@ -270,6 +298,12 @@ class DialHttpServer(
 
   private val currentAppState = AtomicReference("stopped")
   private val activeVideoId = AtomicReference<String?>(null)
+  private val activePairingCode = AtomicReference<String?>(null)
+  private val isSessionPaused = AtomicBoolean(false)
+
+  fun hasActiveSession(): Boolean = currentAppState.get() == "running"
+
+  fun isPaused(): Boolean = isSessionPaused.get()
 
   override fun serve(session: IHTTPSession): Response {
     val uri = session.uri.trimEnd('/').ifEmpty { "/" }
@@ -294,13 +328,16 @@ class DialHttpServer(
         method == Method.DELETE && (uri == "/apps/YouTube" || uri == "/apps/YouTube/run") -> {
           currentAppState.set("stopped")
           activeVideoId.set(null)
+          activePairingCode.set(null)
+          isSessionPaused.set(false)
           ReceiverTelemetry.appendLog("DIAL", "Received DELETE /apps/YouTube/run (stopped)")
+          onYouTubeCastRequest(YouTubeDialLaunchRequest(action = YouTubeDialAction.STOP))
           newFixedLengthResponse(Response.Status.OK, "text/plain", "Stopped")
         }
 
         method == Method.GET && (uri == "/" || uri == "/health") -> {
           val json =
-            """{"service":"Linkradar Receiver","dialPort":$listeningPort,"state":"${currentAppState.get()}"}"""
+            """{"service":"Linkradar Receiver","dialPort":$listeningPort,"state":"${currentAppState.get()}","paused":${isSessionPaused.get()}}"""
           newFixedLengthResponse(Response.Status.OK, "application/json", json)
         }
 
@@ -390,21 +427,35 @@ class DialHttpServer(
 
     val extractedPairingCode = extractPairingCode(params, combinedPayload)
     val extractedVideoId = extractVideoId(params, combinedPayload, extractedPairingCode)
+    val extractedPlaylistId = extractPlaylistId(params, combinedPayload)
     val startSeconds = params["t"]?.removeSuffix("s")?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+    val wasRunning = currentAppState.get() == "running"
+    val action = resolveDialAction(params, combinedPayload, extractedVideoId, extractedPairingCode, wasRunning)
 
-    activeVideoId.set(extractedVideoId ?: extractedPairingCode ?: "YouTube")
+    if (!extractedPairingCode.isNullOrBlank()) {
+      activePairingCode.set(extractedPairingCode)
+    }
+    if (!extractedVideoId.isNullOrBlank()) {
+      activeVideoId.set(extractedVideoId)
+    } else if (activeVideoId.get() == null) {
+      activeVideoId.set(extractedPairingCode ?: "YouTube")
+    }
+
     currentAppState.set("running")
+    isSessionPaused.set(action == YouTubeDialAction.PAUSE)
 
     ReceiverTelemetry.appendLog(
       "DIAL",
-      "POST /apps/YouTube -> v=${extractedVideoId ?: "none"}, pairingCode=${extractedPairingCode ?: "none"}",
+      "POST /apps/YouTube -> action=$action, v=${extractedVideoId ?: "none"}, pairingCode=${extractedPairingCode ?: "none"}",
     )
 
     onYouTubeCastRequest(
       YouTubeDialLaunchRequest(
         videoId = extractedVideoId,
         pairingCode = extractedPairingCode,
+        playlistId = extractedPlaylistId,
         startSeconds = startSeconds,
+        action = action,
         rawPayload = combinedPayload,
       ),
     )
@@ -508,6 +559,50 @@ class DialHttpServer(
       return direct
     }
     return PAIRING_CODE_REGEX.find(combinedPayload)?.groupValues?.getOrNull(1)
+  }
+
+  private fun extractPlaylistId(
+    params: Map<String, String>,
+    combinedPayload: String,
+  ): String? {
+    val direct = (params["list"] ?: params["playlistId"] ?: params["playlist_id"])?.trim()
+    if (!direct.isNullOrBlank()) {
+      return direct
+    }
+    return PLAYLIST_ID_REGEX.find(combinedPayload)?.groupValues?.getOrNull(1)
+  }
+
+  private fun resolveDialAction(
+    params: Map<String, String>,
+    combinedPayload: String,
+    videoId: String?,
+    pairingCode: String?,
+    wasRunning: Boolean,
+  ): YouTubeDialAction {
+    val stateHint =
+      (params["cmd"] ?: params["command"] ?: params["action"] ?: params["state"] ?: params["event"])
+        ?.trim()
+        ?.lowercase(Locale.US)
+
+    val requestsPause =
+      stateHint in setOf("pause", "paused") ||
+        (videoId == null && PAUSE_HINT_REGEX.containsMatchIn(combinedPayload))
+    if (requestsPause) {
+      return YouTubeDialAction.PAUSE
+    }
+
+    val requestsResumeOnly =
+      wasRunning &&
+        videoId == null &&
+        pairingCode == null &&
+        (stateHint in setOf("play", "playing", "resume") ||
+          PLAY_HINT_REGEX.containsMatchIn(combinedPayload) ||
+          combinedPayload.isBlank())
+    if (requestsResumeOnly) {
+      return YouTubeDialAction.RESUME_WAKE
+    }
+
+    return YouTubeDialAction.PLAY_OR_CAST
   }
 
   private fun extractVideoId(

@@ -168,4 +168,57 @@ class DialHttpServerTest {
       server.stop()
     }
   }
+
+  @Test
+  fun `pause keeps DIAL session running and subsequent empty POST triggers RESUME_WAKE`() {
+    val events = mutableListOf<YouTubeDialLaunchRequest>()
+    val server =
+      DialHttpServer(
+        port = 0,
+        deviceUuid = "1234-5678",
+        localIpProvider = { "127.0.0.1" },
+        onYouTubeCastRequest = { events.add(it) },
+      )
+    server.start(NanoHTTPD.SOCKET_READ_TIMEOUT, false)
+    try {
+      // 1. Start cast session with a video
+      val post1 = URL("http://127.0.0.1:${server.listeningPort}/apps/YouTube").openConnection() as HttpURLConnection
+      post1.requestMethod = "POST"
+      post1.doOutput = true
+      post1.outputStream.use { it.write("v=dQw4w9WgXcQ".toByteArray()) }
+      assertEquals(201, post1.responseCode)
+
+      // 2. Pause while minimized in background
+      val postPause = URL("http://127.0.0.1:${server.listeningPort}/apps/YouTube").openConnection() as HttpURLConnection
+      postPause.requestMethod = "POST"
+      postPause.doOutput = true
+      postPause.outputStream.use { it.write("cmd=pause".toByteArray()) }
+      assertEquals(201, postPause.responseCode)
+      assertTrue(server.hasActiveSession())
+      assertTrue(server.isPaused())
+
+      // 3. Status endpoint still reports running so phone stays paired
+      val statusConn = URL("http://127.0.0.1:${server.listeningPort}/apps/YouTube").openConnection() as HttpURLConnection
+      assertEquals(200, statusConn.responseCode)
+      val statusXml = statusConn.inputStream.bufferedReader().readText()
+      assertTrue(statusXml.contains("<state>running</state>"))
+
+      // 4. Resume/wake trigger
+      val postResume = URL("http://127.0.0.1:${server.listeningPort}/apps/YouTube").openConnection() as HttpURLConnection
+      postResume.requestMethod = "POST"
+      postResume.doOutput = true
+      postResume.outputStream.use { it.write("cmd=play".toByteArray()) }
+      assertEquals(201, postResume.responseCode)
+      assertEquals(com.linkradar.receiver.YouTubeDialAction.PAUSE, events[1].action)
+      assertEquals(com.linkradar.receiver.YouTubeDialAction.RESUME_WAKE, events[2].action)
+
+      // 5. Explicit DELETE stops the session
+      val deleteConn = URL("http://127.0.0.1:${server.listeningPort}/apps/YouTube/run").openConnection() as HttpURLConnection
+      deleteConn.requestMethod = "DELETE"
+      assertEquals(200, deleteConn.responseCode)
+      assertEquals(com.linkradar.receiver.YouTubeDialAction.STOP, events[3].action)
+    } finally {
+      server.stop()
+    }
+  }
 }
