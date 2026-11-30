@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.LinkradarReceiver" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#080C16</item>
+    </style>
+</resources>

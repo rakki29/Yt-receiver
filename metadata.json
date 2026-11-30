@@ -1,0 +1,6 @@
+{
+  "name": "Linkradar Receiver",
+  "description": "Android TV background DIAL and SSDP casting receiver that discovers local cast sessions and launches YouTube videos in the foreground.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

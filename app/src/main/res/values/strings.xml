@@ -1,0 +1,24 @@
+<resources>
+    <string name="app_name">Linkradar Receiver</string>
+    <string name="app_subtitle">Android TV DIAL &amp; SSDP Cast Bridge</string>
+    <string name="service_status_active">RECEIVER ACTIVE</string>
+    <string name="service_status_stopped">RECEIVER STANDBY</string>
+    <string name="action_start_service">Start Cast Receiver</string>
+    <string name="action_stop_service">Stop Cast Receiver</string>
+    <string name="action_grant_overlay">Enable Background Launch Permission</string>
+    <string name="overlay_permission_title">Background Activity Launch</string>
+    <string name="overlay_permission_granted">Granted — YouTube can launch over idle TV screens</string>
+    <string name="overlay_permission_missing">Recommended on Android 10+ TV boxes so DIAL can bring YouTube to the foreground</string>
+    <string name="label_dial_endpoint">DIAL Endpoint</string>
+    <string name="label_ssdp_multicast">SSDP Discovery</string>
+    <string name="label_discovery_hits">Discovery Responses</string>
+    <string name="label_last_video">Last Cast Video</string>
+    <string name="label_activity_log">Live Receiver Telemetry</string>
+    <string name="empty_activity_log">Waiting for SSDP M-SEARCH or DIAL /apps/YouTube requests on the local network…</string>
+    <string name="none_yet">None yet</string>
+    <string name="notification_channel_name">Linkradar Cast Service</string>
+    <string name="notification_channel_description">Keeps SSDP discovery and DIAL HTTP server active on your local network</string>
+    <string name="notification_title">Linkradar Receiver Active</string>
+    <string name="notification_text_template">Listening on %1$s:8008 for YouTube cast requests</string>
+    <string name="notification_action_stop">Stop Receiver</string>
+</resources>
