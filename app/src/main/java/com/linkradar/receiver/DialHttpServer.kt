@@ -1,5 +1,13 @@
 package com.linkradar.receiver
 
+import android.app.ActivityManager
+import android.app.ActivityOptions
+import android.app.PendingIntent
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.util.Log
 import fi.iki.elonen.NanoHTTPD
 import java.io.ByteArrayOutputStream
@@ -16,8 +24,9 @@ data class YouTubeDialLaunchRequest(
 
 /**
  * Lightweight DIAL (Discovery and Launch) HTTP server running on port 8008 via NanoHTTPD.
- * Serves UPnP device description XML with Application-URL header and handles /apps/YouTube
- * status and launch/pairing requests without rejecting valid DIAL payloads.
+ * Serves UPnP device description XML with Application-URL header, handles /apps/YouTube
+ * status and launch/pairing requests, and builds/dispatches foreground-forcing YouTube intents
+ * for both cold starts and already-running background YouTube tasks.
  */
 class DialHttpServer(
   port: Int = DEFAULT_PORT,
@@ -30,16 +39,187 @@ class DialHttpServer(
   companion object {
     private const val TAG = "DialHttpServer"
     const val DEFAULT_PORT = 8008
+
     private val VIDEO_ID_EXACT_REGEX = Regex("^[A-Za-z0-9_-]{11}$")
     private val VIDEO_ID_PARAM_REGEX =
       Regex("""(?:^|[?&\s,"'])(?:v|videoId|video_id)[=:"'\s]+([A-Za-z0-9_-]{11})""")
     private val YOUTUBE_URL_REGEX =
       Regex("""(?:youtube\.com/(?:watch\?[^"\s]*v=|shorts/|embed/)|youtu\.be/)([A-Za-z0-9_-]{11})""")
-    private val STANDALONE_VIDEO_ID_REGEX = Regex("""(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])""")
+    private val STANDALONE_VIDEO_ID_REGEX =
+      Regex("""(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])""")
     private val PAIRING_CODE_REGEX =
       Regex("""(?:^|[?&\s,"'])(?:pairingCode|pairing_code)[=:"'\s]+([A-Za-z0-9_-]{4,128})""")
     private val IGNORED_11_CHAR_TOKENS =
       setOf("pairingCode", "pairing_code", "application", "dial_launch")
+
+    private val YOUTUBE_TV_PACKAGES =
+      listOf(
+        "com.google.android.youtube.tv",
+        "com.google.android.youtube",
+        "com.teamsmart.videomanager.tv",
+        "com.liskovsoft.smarttubetv.beta",
+        "com.liskovsoft.smarttubetv",
+      )
+
+    fun findInstalledYouTubePackage(context: Context): String? {
+      val pm = context.packageManager
+      val probeUri = Uri.parse("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+      for (pkg in YOUTUBE_TV_PACKAGES) {
+        val probe = Intent(Intent.ACTION_VIEW, probeUri).apply { setPackage(pkg) }
+        if (
+          probe.resolveActivity(pm) != null ||
+            pm.getLeanbackLaunchIntentForPackage(pkg) != null ||
+            pm.getLaunchIntentForPackage(pkg) != null
+        ) {
+          return pkg
+        }
+      }
+      return null
+    }
+
+    /**
+     * Builds an Intent configured to bring an existing background YouTube task to the front or
+     * cold-start it with the requested video ID / pairing code.
+     */
+    fun buildYouTubeLaunchIntent(
+      context: Context,
+      request: YouTubeDialLaunchRequest,
+    ): Pair<Intent, String?> {
+      val resolvedPackage = findInstalledYouTubePackage(context)
+      val flags =
+        Intent.FLAG_ACTIVITY_NEW_TASK or
+          Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+          Intent.FLAG_ACTIVITY_SINGLE_TOP or
+          Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+
+      val intent =
+        when {
+          !request.videoId.isNullOrBlank() -> {
+            val watchUrl =
+              buildString {
+                append("https://www.youtube.com/watch?v=").append(request.videoId)
+                if (request.startSeconds > 0) {
+                  append("&t=").append(request.startSeconds).append("s")
+                }
+              }
+            Intent(Intent.ACTION_VIEW, Uri.parse(watchUrl)).apply {
+              if (resolvedPackage != null) {
+                setPackage(resolvedPackage)
+              }
+              putExtra(Intent.EXTRA_TEXT, watchUrl)
+            }
+          }
+
+          !request.pairingCode.isNullOrBlank() -> {
+            val pairingUri =
+              Uri.parse(
+                "https://www.youtube.com/tv?pairingCode=${Uri.encode(request.pairingCode)}",
+              )
+            Intent(Intent.ACTION_VIEW, pairingUri).apply {
+              if (resolvedPackage != null) {
+                setPackage(resolvedPackage)
+              }
+              putExtra("pairingCode", request.pairingCode)
+            }
+          }
+
+          else -> {
+            val pkgLauncher =
+              resolvedPackage?.let { pkg ->
+                context.packageManager.getLeanbackLaunchIntentForPackage(pkg)
+                  ?: context.packageManager.getLaunchIntentForPackage(pkg)
+              }
+            pkgLauncher ?: Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com"))
+          }
+        }.apply {
+          addFlags(flags)
+        }
+
+      return intent to resolvedPackage
+    }
+
+    /**
+     * Forces the YouTube app to the foreground whether it is cold-starting or minimized in a
+     * background task. Uses ActivityManager task reordering when available plus a fresh
+     * PendingIntent (FLAG_CANCEL_CURRENT) with FLAG_ACTIVITY_NEW_TASK |
+     * FLAG_ACTIVITY_REORDER_TO_FRONT | FLAG_ACTIVITY_SINGLE_TOP.
+     */
+    fun launchYouTubeToForeground(
+      context: Context,
+      request: YouTubeDialLaunchRequest,
+    ): Boolean {
+      val targetLabel = request.videoId ?: request.pairingCode ?: "YouTube App"
+      val (youtubeIntent, resolvedPackage) = buildYouTubeLaunchIntent(context, request)
+
+      // 1. If a matching YouTube task is visible to ActivityManager, move it forward first.
+      if (resolvedPackage != null) {
+        tryMovePackageTaskToFront(context, resolvedPackage)
+      }
+
+      // 2. Dispatch the fresh Intent using PendingIntent + ActivityOptions (API 34+) or startActivity.
+      return try {
+        val requestCode = (System.currentTimeMillis() and 0x7FFFFFFF).toInt()
+        val pendingIntent =
+          PendingIntent.getActivity(
+            context,
+            requestCode,
+            youtubeIntent,
+            PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+          )
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+          val options =
+            ActivityOptions.makeBasic()
+              .setPendingIntentBackgroundActivityStartMode(
+                ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED,
+              )
+          pendingIntent.send(options.toBundle())
+        } else {
+          context.startActivity(youtubeIntent)
+        }
+
+        val pkgLabel = resolvedPackage ?: "default handler"
+        ReceiverTelemetry.recordCastLaunch(targetLabel, "Foreground launch -> $pkgLabel")
+        true
+      } catch (e: PendingIntent.CanceledException) {
+        Log.w(TAG, "PendingIntent canceled; falling back to startActivity", e)
+        runCatching {
+          context.startActivity(youtubeIntent)
+          val pkgLabel = resolvedPackage ?: "default handler"
+          ReceiverTelemetry.recordCastLaunch(targetLabel, "Foreground launch -> $pkgLabel")
+          true
+        }
+          .getOrElse { false }
+      } catch (e: ActivityNotFoundException) {
+        Log.w(TAG, "No activity available to handle YouTube intent", e)
+        ReceiverTelemetry.recordCastLaunch(targetLabel, "No YouTube player installed on device")
+        false
+      } catch (e: SecurityException) {
+        Log.w(TAG, "Background launch blocked by OS policy", e)
+        false
+      } catch (e: Exception) {
+        Log.w(TAG, "YouTube launch error: ${e.message}")
+        false
+      }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun tryMovePackageTaskToFront(context: Context, targetPackage: String) {
+      try {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return
+        val runningTasks = am.getRunningTasks(12) ?: return
+        for (task in runningTasks) {
+          val basePackage = task.baseActivity?.packageName
+          val topPackage = task.topActivity?.packageName
+          if (basePackage == targetPackage || topPackage == targetPackage) {
+            am.moveTaskToFront(task.id, ActivityManager.MOVE_TASK_WITH_HOME)
+            break
+          }
+        }
+      } catch (_: Exception) {
+        // getRunningTasks may return only own tasks on newer Android releases; Intent flags handle it
+      }
+    }
   }
 
   private val currentAppState = AtomicReference("stopped")
@@ -201,7 +381,6 @@ class DialHttpServer(
       return parsedPostData
     }
 
-    // Fallback: if Content-Length is present and parseBody didn't populate postData
     val contentLength = session.headers["content-length"]?.toIntOrNull() ?: 0
     if (contentLength > 0 && session.parameters.isEmpty()) {
       return try {
@@ -299,11 +478,9 @@ class DialHttpServer(
       YOUTUBE_URL_REGEX.find(value)?.groupValues?.getOrNull(1)?.let { return it }
     }
 
-    // Check explicit URL/param patterns anywhere in raw body or query string
     YOUTUBE_URL_REGEX.find(combinedPayload)?.groupValues?.getOrNull(1)?.let { return it }
     VIDEO_ID_PARAM_REGEX.find(combinedPayload)?.groupValues?.getOrNull(1)?.let { return it }
 
-    // Fallback: extract standalone 11-character YouTube video ID from raw body if no pairingCode
     if (pairingCode == null) {
       for (match in STANDALONE_VIDEO_ID_REGEX.findAll(combinedPayload)) {
         val candidate = match.groupValues[1]

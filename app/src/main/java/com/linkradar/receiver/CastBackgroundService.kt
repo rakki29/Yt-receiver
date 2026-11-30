@@ -6,7 +6,6 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -291,8 +290,7 @@ class CastBackgroundService : Service() {
     val launched = tryStartViaBridge(bridgeIntent)
     if (!launched) {
       LaunchBridgeTracker.consumeIfStillPending(token)
-      // Fallback: attempt direct YouTube launch, and always post heads-up notification if blocked
-      val directSuccess = tryDirectYouTubeLaunch(request, targetLabel)
+      val directSuccess = DialHttpServer.launchYouTubeToForeground(this, request)
       if (!directSuccess) {
         postHeadsUpLaunchNotification(request)
       }
@@ -321,9 +319,9 @@ class CastBackgroundService : Service() {
         val pendingIntent =
           PendingIntent.getActivity(
             this,
-            System.currentTimeMillis().toInt(),
+            (System.currentTimeMillis() and 0x7FFFFFFF).toInt(),
             bridgeIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_IMMUTABLE,
           )
         val options =
           ActivityOptions.makeBasic()
@@ -343,52 +341,6 @@ class CastBackgroundService : Service() {
       false
     } catch (e: Exception) {
       Log.w(TAG, "Bridge launch error: ${e.message}")
-      false
-    }
-  }
-
-  private fun tryDirectYouTubeLaunch(
-    request: YouTubeDialLaunchRequest,
-    targetLabel: String,
-  ): Boolean {
-    val (youtubeIntent, resolvedPackage) =
-      YouTubeLaunchHelper.buildYouTubeLaunchIntent(
-        context = this,
-        videoId = request.videoId,
-        pairingCode = request.pairingCode,
-        startSeconds = request.startSeconds,
-      )
-
-    return try {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-        val pendingIntent =
-          PendingIntent.getActivity(
-            this,
-            (System.currentTimeMillis() + 1).toInt(),
-            youtubeIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-          )
-        val options =
-          ActivityOptions.makeBasic()
-            .setPendingIntentBackgroundActivityStartMode(
-              ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED,
-            )
-        pendingIntent.send(options.toBundle())
-      } else {
-        startActivity(youtubeIntent)
-      }
-      val pkgLabel = resolvedPackage ?: "default handler"
-      ReceiverTelemetry.recordCastLaunch(targetLabel, "Direct launch -> $pkgLabel")
-      true
-    } catch (e: ActivityNotFoundException) {
-      Log.w(TAG, "No activity available to handle YouTube intent", e)
-      ReceiverTelemetry.recordCastLaunch(targetLabel, "No YouTube player installed on device")
-      false
-    } catch (e: SecurityException) {
-      Log.w(TAG, "Direct background launch blocked by OS policy", e)
-      false
-    } catch (e: Exception) {
-      Log.w(TAG, "Direct launch error: ${e.message}")
       false
     }
   }
@@ -442,20 +394,14 @@ class CastBackgroundService : Service() {
   }
 
   private fun postHeadsUpLaunchNotification(request: YouTubeDialLaunchRequest) {
-    val (youtubeIntent, _) =
-      YouTubeLaunchHelper.buildYouTubeLaunchIntent(
-        context = this,
-        videoId = request.videoId,
-        pairingCode = request.pairingCode,
-        startSeconds = request.startSeconds,
-      )
+    val (youtubeIntent, _) = DialHttpServer.buildYouTubeLaunchIntent(this, request)
 
     val launchPendingIntent =
       PendingIntent.getActivity(
         this,
-        System.currentTimeMillis().toInt(),
+        (System.currentTimeMillis() and 0x7FFFFFFF).toInt(),
         youtubeIntent,
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
 
     val contentText =
