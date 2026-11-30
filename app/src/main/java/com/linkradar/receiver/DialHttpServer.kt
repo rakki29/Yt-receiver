@@ -62,16 +62,43 @@ class DialHttpServer(
         "com.liskovsoft.smarttubetv",
       )
 
+    /**
+     * Resolves the official TV system launcher intent for [targetPackage] using the exact APIs
+     * invoked by the Android TV Leanback Launcher and hardware remote YouTube button:
+     * 1) PackageManager.getLeanbackLaunchIntentForPackage
+     * 2) Explicit ACTION_MAIN + CATEGORY_LEANBACK_LAUNCHER query
+     * 3) PackageManager.getLaunchIntentForPackage fallback
+     */
+    @Suppress("DEPRECATION")
+    fun resolveLeanbackLauncherIntent(context: Context, targetPackage: String): Intent? {
+      val pm = context.packageManager
+
+      pm.getLeanbackLaunchIntentForPackage(targetPackage)?.let { return it }
+
+      val leanbackQuery =
+        Intent(Intent.ACTION_MAIN)
+          .addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER)
+          .setPackage(targetPackage)
+      val resolveInfos = pm.queryIntentActivities(leanbackQuery, 0)
+      val activityInfo = resolveInfos.firstOrNull()?.activityInfo
+      if (activityInfo != null) {
+        return Intent(Intent.ACTION_MAIN)
+          .addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER)
+          .setClassName(activityInfo.packageName, activityInfo.name)
+      }
+
+      return pm.getLaunchIntentForPackage(targetPackage)
+    }
+
     fun findInstalledYouTubePackage(context: Context): String? {
       val pm = context.packageManager
       val probeUri = Uri.parse("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
       for (pkg in YOUTUBE_TV_PACKAGES) {
+        if (resolveLeanbackLauncherIntent(context, pkg) != null) {
+          return pkg
+        }
         val probe = Intent(Intent.ACTION_VIEW, probeUri).apply { setPackage(pkg) }
-        if (
-          probe.resolveActivity(pm) != null ||
-            pm.getLeanbackLaunchIntentForPackage(pkg) != null ||
-            pm.getLaunchIntentForPackage(pkg) != null
-        ) {
+        if (probe.resolveActivity(pm) != null) {
           return pkg
         }
       }
@@ -79,9 +106,11 @@ class DialHttpServer(
     }
 
     /**
-     * Builds the YouTube launch Intent using FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_REORDER_TO_FRONT |
-     * FLAG_ACTIVITY_SINGLE_TOP so existing background tasks come cleanly to the foreground without
-     * clearing or disrupting the active YouTube session.
+     * Builds the YouTube launch Intent using the system Leanback/launcher resolver
+     * (ACTION_MAIN + CATEGORY_LEANBACK_LAUNCHER / getLaunchIntentForPackage) and attaches the
+     * incoming video ID or pairing payload along with FLAG_ACTIVITY_NEW_TASK |
+     * FLAG_ACTIVITY_REORDER_TO_FRONT | FLAG_ACTIVITY_SINGLE_TOP so minimized YouTube tasks wake
+     * immediately to the foreground like the hardware YouTube remote button.
      */
     fun buildYouTubeLaunchIntent(
       context: Context,
@@ -93,44 +122,55 @@ class DialHttpServer(
           Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
           Intent.FLAG_ACTIVITY_SINGLE_TOP
 
-      val intent =
-        when {
-          !request.videoId.isNullOrBlank() -> {
-            val watchUrl =
-              buildString {
-                append("https://www.youtube.com/watch?v=").append(request.videoId)
-                if (request.startSeconds > 0) {
-                  append("&t=").append(request.startSeconds).append("s")
-                }
-              }
-            Intent(Intent.ACTION_VIEW, Uri.parse(watchUrl)).apply {
-              if (resolvedPackage != null) {
-                setPackage(resolvedPackage)
-              }
-              putExtra(Intent.EXTRA_TEXT, watchUrl)
+      val watchUrl =
+        if (!request.videoId.isNullOrBlank()) {
+          buildString {
+            append("https://www.youtube.com/watch?v=").append(request.videoId)
+            if (request.startSeconds > 0) {
+              append("&t=").append(request.startSeconds).append("s")
             }
           }
+        } else {
+          null
+        }
 
-          !request.pairingCode.isNullOrBlank() -> {
-            val pairingUri =
-              Uri.parse(
-                "https://www.youtube.com/tv?pairingCode=${Uri.encode(request.pairingCode)}",
-              )
-            Intent(Intent.ACTION_VIEW, pairingUri).apply {
-              if (resolvedPackage != null) {
-                setPackage(resolvedPackage)
-              }
+      val pairingUrl =
+        if (watchUrl == null && !request.pairingCode.isNullOrBlank()) {
+          "https://www.youtube.com/tv?pairingCode=${Uri.encode(request.pairingCode)}"
+        } else {
+          null
+        }
+
+      val systemLauncherIntent =
+        resolvedPackage?.let { pkg -> resolveLeanbackLauncherIntent(context, pkg) }
+
+      val intent =
+        if (systemLauncherIntent != null) {
+          systemLauncherIntent.apply {
+            if (watchUrl != null) {
+              data = Uri.parse(watchUrl)
+              putExtra(Intent.EXTRA_TEXT, watchUrl)
+              putExtra("v", request.videoId)
+            } else if (pairingUrl != null) {
+              data = Uri.parse(pairingUrl)
+            }
+            if (!request.pairingCode.isNullOrBlank()) {
               putExtra("pairingCode", request.pairingCode)
             }
           }
-
-          else -> {
-            val pkgLauncher =
-              resolvedPackage?.let { pkg ->
-                context.packageManager.getLeanbackLaunchIntentForPackage(pkg)
-                  ?: context.packageManager.getLaunchIntentForPackage(pkg)
-              }
-            pkgLauncher ?: Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com"))
+        } else {
+          val fallbackUri = Uri.parse(watchUrl ?: pairingUrl ?: "https://www.youtube.com")
+          Intent(Intent.ACTION_VIEW, fallbackUri).apply {
+            if (resolvedPackage != null) {
+              setPackage(resolvedPackage)
+            }
+            if (watchUrl != null) {
+              putExtra(Intent.EXTRA_TEXT, watchUrl)
+              putExtra("v", request.videoId)
+            }
+            if (!request.pairingCode.isNullOrBlank()) {
+              putExtra("pairingCode", request.pairingCode)
+            }
           }
         }.apply {
           addFlags(flags)
