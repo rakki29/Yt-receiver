@@ -1,6 +1,7 @@
 package com.linkradar.receiver
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -8,6 +9,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -118,8 +120,8 @@ import kotlinx.coroutines.flow.StateFlow
 class ReceiverViewModel : ViewModel() {
   val receiverState: StateFlow<ReceiverState> = ReceiverTelemetry.state
 
-  fun refreshNetworkAddress() {
-    val ip = NetworkUtils.resolveLocalIpv4Address()
+  fun refreshNetworkAddress(context: Context) {
+    val ip = NetworkUtils.resolveLocalIpv4Address(context.applicationContext)
     ReceiverTelemetry.updateLocalIp(ip)
   }
 
@@ -160,12 +162,18 @@ fun ReceiverDashboardScreen(viewModel: ReceiverViewModel) {
   val lifecycleOwner = LocalLifecycleOwner.current
 
   var canDrawOverlays by remember { mutableStateOf(checkOverlayPermission(context)) }
+  var overlaySettingsSupported by remember { mutableStateOf(isOverlaySettingsSupported(context)) }
+  var hideUnsupportedBanner by remember { mutableStateOf(!overlaySettingsSupported && !canDrawOverlays) }
 
   DisposableEffect(lifecycleOwner) {
     val observer = LifecycleEventObserver { _, event ->
       if (event == Lifecycle.Event.ON_RESUME) {
         canDrawOverlays = checkOverlayPermission(context)
-        viewModel.refreshNetworkAddress()
+        overlaySettingsSupported = isOverlaySettingsSupported(context)
+        if (!overlaySettingsSupported && !canDrawOverlays) {
+          hideUnsupportedBanner = true
+        }
+        viewModel.refreshNetworkAddress(context)
       }
     }
     lifecycleOwner.lifecycle.addObserver(observer)
@@ -174,7 +182,6 @@ fun ReceiverDashboardScreen(viewModel: ReceiverViewModel) {
 
   val notificationPermissionLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
-      // Start foreground service regardless; notification visibility respects OS grant
       viewModel.startReceiver(context)
     }
 
@@ -193,13 +200,42 @@ fun ReceiverDashboardScreen(viewModel: ReceiverViewModel) {
   val onStopClick: () -> Unit = { viewModel.stopReceiver(context) }
 
   val onOpenOverlaySettings: () -> Unit = {
+    val adbHint =
+      "Overlay settings unsupported on this TV. Grant via ADB: adb shell appops set ${context.packageName} SYSTEM_ALERT_WINDOW allow"
+
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-      val intent =
+      val packageIntent =
         Intent(
           Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
           Uri.parse("package:${context.packageName}"),
         )
-      context.startActivity(intent)
+      val genericIntent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)
+      val pm = context.packageManager
+
+      val targetIntent =
+        when {
+          packageIntent.resolveActivity(pm) != null -> packageIntent
+          genericIntent.resolveActivity(pm) != null -> genericIntent
+          else -> null
+        }
+
+      if (targetIntent == null) {
+        hideUnsupportedBanner = true
+        ReceiverTelemetry.appendLog("PERMS", adbHint)
+        Toast.makeText(context, adbHint, Toast.LENGTH_LONG).show()
+      } else {
+        try {
+          context.startActivity(targetIntent)
+        } catch (_: ActivityNotFoundException) {
+          hideUnsupportedBanner = true
+          ReceiverTelemetry.appendLog("PERMS", adbHint)
+          Toast.makeText(context, adbHint, Toast.LENGTH_LONG).show()
+        } catch (_: Exception) {
+          hideUnsupportedBanner = true
+          ReceiverTelemetry.appendLog("PERMS", adbHint)
+          Toast.makeText(context, adbHint, Toast.LENGTH_LONG).show()
+        }
+      }
     }
   }
 
@@ -238,10 +274,12 @@ fun ReceiverDashboardScreen(viewModel: ReceiverViewModel) {
                 onStopClick = onStopClick,
               )
               TelemetryGrid(state = state)
-              OverlayPermissionCard(
-                canDrawOverlays = canDrawOverlays,
-                onGrantClick = onOpenOverlaySettings,
-              )
+              if (canDrawOverlays || !hideUnsupportedBanner) {
+                OverlayPermissionCard(
+                  canDrawOverlays = canDrawOverlays,
+                  onGrantClick = onOpenOverlaySettings,
+                )
+              }
             }
 
             LiveTelemetryLogCard(
@@ -265,10 +303,12 @@ fun ReceiverDashboardScreen(viewModel: ReceiverViewModel) {
               onStopClick = onStopClick,
             )
             TelemetryGrid(state = state)
-            OverlayPermissionCard(
-              canDrawOverlays = canDrawOverlays,
-              onGrantClick = onOpenOverlaySettings,
-            )
+            if (canDrawOverlays || !hideUnsupportedBanner) {
+              OverlayPermissionCard(
+                canDrawOverlays = canDrawOverlays,
+                onGrantClick = onOpenOverlaySettings,
+              )
+            }
             LiveTelemetryLogCard(
               logs = state.logs,
               modifier = Modifier.fillMaxWidth().height(260.dp),
@@ -367,7 +407,6 @@ private fun RadarPulseIndicator(isActive: Boolean) {
 
   Box(modifier = Modifier.size(64.dp), contentAlignment = Alignment.Center) {
     Canvas(modifier = Modifier.fillMaxSize()) {
-      val center = this.center
       val maxRadius = size.minDimension / 2f
       drawCircle(
         color = if (isActive) ElectricCyanContainer else SlateSurfaceElevated,
@@ -741,4 +780,17 @@ private fun checkOverlayPermission(context: Context): Boolean {
   } else {
     true
   }
+}
+
+private fun isOverlaySettingsSupported(context: Context): Boolean {
+  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false
+  val pm = context.packageManager
+  val packageIntent =
+    Intent(
+      Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+      Uri.parse("package:${context.packageName}"),
+    )
+  if (packageIntent.resolveActivity(pm) != null) return true
+  val genericIntent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)
+  return genericIntent.resolveActivity(pm) != null
 }

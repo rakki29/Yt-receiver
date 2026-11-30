@@ -1,6 +1,8 @@
 package com.linkradar.receiver
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.provider.Settings
 import java.net.Inet4Address
 import java.net.NetworkInterface
@@ -88,16 +90,16 @@ object ReceiverTelemetry {
     appendLog("SSDP", "Responded to M-SEARCH from $remoteHost")
   }
 
-  fun recordCastLaunch(videoId: String, launcherDetail: String) {
+  fun recordCastLaunch(targetLabel: String, launcherDetail: String) {
     val now = synchronized(timeFormat) { timeFormat.format(Date()) }
     _state.update {
       it.copy(
         castRequestsHandled = it.castRequestsHandled + 1,
-        lastVideoId = videoId,
+        lastVideoId = targetLabel,
         lastCastTimestamp = now,
       )
     }
-    appendLog("DIAL", "Cast video '$videoId' -> $launcherDetail")
+    appendLog("DIAL", "Cast '$targetLabel' -> $launcherDetail")
   }
 
   fun appendLog(source: String, message: String, isError: Boolean = false) {
@@ -118,16 +120,33 @@ object ReceiverTelemetry {
 }
 
 object NetworkUtils {
-  fun resolveLocalIpv4Address(): String {
-    return findActiveNetworkInterfaceAndIp()?.second ?: "127.0.0.1"
+  private val IGNORED_INTERFACE_PREFIXES =
+    listOf("lo", "tun", "tap", "ppp", "p2p", "rmnet", "ccmni", "dummy", "docker", "veth", "ap")
+
+  fun resolveLocalIpv4Address(context: Context? = null): String {
+    return findActiveNetworkInterfaceAndIp(context)?.second ?: "127.0.0.1"
   }
 
-  fun findActiveNetworkInterfaceAndIp(): Pair<NetworkInterface, String>? {
+  fun findActiveNetworkInterfaceAndIp(context: Context? = null): Pair<NetworkInterface, String>? {
+    if (context != null) {
+      resolveFromConnectivityManager(context)?.let { return it }
+    }
+    return findAllMulticastIpv4Interfaces().firstOrNull()
+  }
+
+  fun findAllMulticastIpv4Interfaces(): List<Pair<NetworkInterface, String>> {
     return try {
       val interfaces = Collections.list(NetworkInterface.getNetworkInterfaces())
       val candidates = mutableListOf<Pair<NetworkInterface, String>>()
       for (networkInterface in interfaces) {
         if (!networkInterface.isUp || networkInterface.isLoopback || networkInterface.isVirtual) {
+          continue
+        }
+        val nameLower = networkInterface.name.lowercase(Locale.US)
+        if (IGNORED_INTERFACE_PREFIXES.any { nameLower.startsWith(it) }) {
+          continue
+        }
+        if (!runCatching { networkInterface.supportsMulticast() }.getOrDefault(true)) {
           continue
         }
         val addresses = Collections.list(networkInterface.inetAddresses)
@@ -138,11 +157,52 @@ object NetworkUtils {
           }
         }
       }
-      // Prefer Ethernet or Wi-Fi interfaces on Android TV boxes
-      candidates.firstOrNull { (iface, _) ->
+      candidates.sortedBy { (iface, _) ->
         val name = iface.name.lowercase(Locale.US)
-        name.startsWith("eth") || name.startsWith("wlan")
-      } ?: candidates.firstOrNull()
+        when {
+          name.startsWith("wlan") -> 0
+          name.startsWith("eth") -> 1
+          else -> 2
+        }
+      }
+    } catch (_: Exception) {
+      emptyList()
+    }
+  }
+
+  private fun resolveFromConnectivityManager(context: Context): Pair<NetworkInterface, String>? {
+    return try {
+      val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        ?: return null
+      val networks = cm.allNetworks
+      var fallback: Pair<NetworkInterface, String>? = null
+      for (network in networks) {
+        val caps = cm.getNetworkCapabilities(network) ?: continue
+        val isLanTransport =
+          caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        if (!isLanTransport) continue
+
+        val linkProps = cm.getLinkProperties(network) ?: continue
+        val ifaceName = linkProps.interfaceName ?: continue
+        val netIf = NetworkInterface.getByName(ifaceName) ?: continue
+        if (!netIf.isUp || netIf.isLoopback) continue
+
+        val ipv4 =
+          linkProps.linkAddresses
+            .mapNotNull { it.address as? Inet4Address }
+            .firstOrNull { !it.isLoopbackAddress && it.isSiteLocalAddress }
+            ?.hostAddress ?: continue
+
+        val pair = netIf to ipv4
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+          return pair
+        }
+        if (fallback == null) {
+          fallback = pair
+        }
+      }
+      fallback
     } catch (_: Exception) {
       null
     }

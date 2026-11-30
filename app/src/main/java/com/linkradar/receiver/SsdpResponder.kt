@@ -1,5 +1,6 @@
 package com.linkradar.receiver
 
+import android.content.Context
 import android.util.Log
 import java.io.IOException
 import java.net.DatagramPacket
@@ -24,21 +25,25 @@ import kotlinx.coroutines.launch
 class SsdpResponder(
   private val deviceUuid: String,
   private val httpPort: Int = DialHttpServer.DEFAULT_PORT,
-  private val localIpProvider: () -> String = { NetworkUtils.resolveLocalIpv4Address() },
+  private val context: Context? = null,
+  private val localIpProvider: () -> String = { NetworkUtils.resolveLocalIpv4Address(context) },
 ) {
   companion object {
     private const val TAG = "SsdpResponder"
     const val SSDP_MULTICAST_ADDRESS = "239.255.255.250"
     const val SSDP_PORT = 1900
     const val DIAL_SERVICE_TYPE = "urn:dial-multiscreen-org:service:dial:1"
+    const val UPNP_ROOT_DEVICE = "upnp:rootdevice"
+    const val SSDP_ALL = "ssdp:all"
     private const val SOCKET_TIMEOUT_MS = 3000
-    private const val ALIVE_INTERVAL_MS = 30_000L
+    private const val ALIVE_INTERVAL_MS = 25_000L
     private const val RECEIVE_BUFFER_SIZE = 4096
   }
 
   private val running = AtomicBoolean(false)
   private var socket: MulticastSocket? = null
-  private var boundNetworkInterface: NetworkInterface? = null
+  private val joinedInterfaces = mutableListOf<NetworkInterface>()
+  private var primaryInterface: NetworkInterface? = null
   private var listenerJob: Job? = null
   private var announcerJob: Job? = null
 
@@ -51,9 +56,10 @@ class SsdpResponder(
       scope.launch(Dispatchers.IO) {
         try {
           openMulticastSocket()
+          val ifaceName = primaryInterface?.name ?: "default"
           ReceiverTelemetry.appendLog(
             "SSDP",
-            "Listening on $SSDP_MULTICAST_ADDRESS:$SSDP_PORT",
+            "Listening on $SSDP_MULTICAST_ADDRESS:$SSDP_PORT ($ifaceName)",
           )
           listenLoop()
         } catch (e: Exception) {
@@ -68,7 +74,7 @@ class SsdpResponder(
 
     announcerJob =
       scope.launch(Dispatchers.IO) {
-        delay(1000L)
+        delay(800L)
         while (isActive && running.get()) {
           sendNotifyAnnouncement(nts = "ssdp:alive")
           delay(ALIVE_INTERVAL_MS)
@@ -83,7 +89,6 @@ class SsdpResponder(
     try {
       sendNotifyAnnouncement(nts = "ssdp:byebye")
     } catch (_: Exception) {
-      // Best-effort ssdp:byebye on shutdown
     }
     announcerJob?.cancel()
     listenerJob?.cancel()
@@ -94,26 +99,52 @@ class SsdpResponder(
 
   private fun openMulticastSocket() {
     val group = InetAddress.getByName(SSDP_MULTICAST_ADDRESS)
+    val groupSocketAddr = InetSocketAddress(group, SSDP_PORT)
+
     val multicastSocket =
       MulticastSocket(null).apply {
         reuseAddress = true
         soTimeout = SOCKET_TIMEOUT_MS
+        timeToLive = 4
         bind(InetSocketAddress(SSDP_PORT))
       }
 
-    val activeInterface = NetworkUtils.findActiveNetworkInterfaceAndIp()?.first
-    boundNetworkInterface = activeInterface
-
-    try {
-      if (activeInterface != null) {
-        multicastSocket.networkInterface = activeInterface
-        multicastSocket.joinGroup(InetSocketAddress(group, SSDP_PORT), activeInterface)
-      } else {
-        @Suppress("DEPRECATION")
-        multicastSocket.joinGroup(group)
+    val preferred = NetworkUtils.findActiveNetworkInterfaceAndIp(context)?.first
+    val allInterfaces = NetworkUtils.findAllMulticastIpv4Interfaces().map { it.first }
+    val targetInterfaces =
+      buildList {
+        if (preferred != null) add(preferred)
+        for (iface in allInterfaces) {
+          if (none { it.name == iface.name }) {
+            add(iface)
+          }
+        }
       }
-    } catch (e: IOException) {
-      Log.w(TAG, "Interface-bound joinGroup failed, falling back to default group join", e)
+
+    joinedInterfaces.clear()
+    primaryInterface = preferred ?: targetInterfaces.firstOrNull()
+
+    // Bind outgoing multicast/unicast interface explicitly for Wi-Fi/Ethernet
+    primaryInterface?.let { activeIf ->
+      try {
+        multicastSocket.networkInterface = activeIf
+      } catch (e: IOException) {
+        Log.w(TAG, "setNetworkInterface(${activeIf.name}) failed", e)
+      }
+    }
+
+    var joinedAny = false
+    for (iface in targetInterfaces) {
+      try {
+        multicastSocket.joinGroup(groupSocketAddr, iface)
+        joinedInterfaces.add(iface)
+        joinedAny = true
+      } catch (e: IOException) {
+        Log.w(TAG, "joinGroup failed on ${iface.name}: ${e.message}")
+      }
+    }
+
+    if (!joinedAny) {
       @Suppress("DEPRECATION")
       multicastSocket.joinGroup(group)
     }
@@ -131,7 +162,6 @@ class SsdpResponder(
         val payload = String(packet.data, 0, packet.length, StandardCharsets.UTF_8)
         handleIncomingPacket(payload, packet.address, packet.port)
       } catch (_: SocketTimeoutException) {
-        // Expected periodic wakeup to check running state
       } catch (e: IOException) {
         if (running.get()) {
           Log.w(TAG, "Receive failed: ${e.message}")
@@ -142,40 +172,45 @@ class SsdpResponder(
   }
 
   private fun handleIncomingPacket(payload: String, senderAddress: InetAddress, senderPort: Int) {
-    if (!payload.startsWith("M-SEARCH", ignoreCase = true)) {
+    val trimmed = payload.trimStart()
+    if (!trimmed.startsWith("M-SEARCH", ignoreCase = true)) {
       return
     }
 
-    val searchTarget = extractHeader(payload, "ST") ?: return
-    val matchesDial =
-      searchTarget.equals(DIAL_SERVICE_TYPE, ignoreCase = true) ||
-        searchTarget.equals("ssdp:all", ignoreCase = true) ||
-        searchTarget.equals("upnp:rootdevice", ignoreCase = true)
+    val searchTarget = extractHeader(trimmed, "ST") ?: return
+    val isDialSearch = searchTarget.equals(DIAL_SERVICE_TYPE, ignoreCase = true)
+    val isSsdpAll = searchTarget.equals(SSDP_ALL, ignoreCase = true)
+    val isRootDevice = searchTarget.equals(UPNP_ROOT_DEVICE, ignoreCase = true)
 
-    if (!matchesDial) {
+    if (!isDialSearch && !isSsdpAll && !isRootDevice) {
       return
     }
 
     val localIp = localIpProvider()
     ReceiverTelemetry.updateLocalIp(localIp)
 
-    val responseTarget =
-      if (searchTarget.equals("upnp:rootdevice", ignoreCase = true)) {
-        "upnp:rootdevice"
-      } else {
-        DIAL_SERVICE_TYPE
+    val targetsToRespond =
+      when {
+        isSsdpAll -> listOf(DIAL_SERVICE_TYPE, UPNP_ROOT_DEVICE)
+        isRootDevice -> listOf(UPNP_ROOT_DEVICE, DIAL_SERVICE_TYPE)
+        else -> listOf(DIAL_SERVICE_TYPE)
       }
 
-    val response = buildSearchResponse(localIp, responseTarget)
-    val responseBytes = response.toByteArray(StandardCharsets.UTF_8)
-    val replyPacket = DatagramPacket(responseBytes, responseBytes.size, senderAddress, senderPort)
-
-    try {
-      socket?.send(replyPacket)
-      ReceiverTelemetry.recordDiscoveryResponse(senderAddress.hostAddress ?: "unknown")
-    } catch (e: IOException) {
-      Log.w(TAG, "Failed to send M-SEARCH response to ${senderAddress.hostAddress}", e)
+    for (target in targetsToRespond) {
+      val response = buildSearchResponse(localIp, target)
+      val responseBytes = response.toByteArray(StandardCharsets.UTF_8)
+      val replyPacket = DatagramPacket(responseBytes, responseBytes.size, senderAddress, senderPort)
+      try {
+        socket?.send(replyPacket)
+      } catch (e: IOException) {
+        Log.w(TAG, "Failed to send M-SEARCH response to ${senderAddress.hostAddress}", e)
+        return
+      }
     }
+
+    ReceiverTelemetry.recordDiscoveryResponse(
+      "${senderAddress.hostAddress ?: "unknown"} (ST=$searchTarget)",
+    )
   }
 
   private fun sendNotifyAnnouncement(nts: String) {
@@ -203,11 +238,17 @@ class SsdpResponder(
     try {
       activeSocket.send(packet)
     } catch (_: Exception) {
-      // Ignore transient send errors when network interface transitions
     }
   }
 
   private fun buildSearchResponse(localIp: String, searchTarget: String): String {
+    val usn =
+      if (searchTarget == UPNP_ROOT_DEVICE) {
+        "uuid:$deviceUuid::$UPNP_ROOT_DEVICE"
+      } else {
+        "uuid:$deviceUuid::$DIAL_SERVICE_TYPE"
+      }
+
     return buildString {
       append("HTTP/1.1 200 OK\r\n")
       append("CACHE-CONTROL: max-age=1800\r\n")
@@ -217,7 +258,7 @@ class SsdpResponder(
       append("01-NLS: 1\r\n")
       append("SERVER: Linux/5.4 UPnP/1.0 LinkradarReceiver/1.0\r\n")
       append("ST: $searchTarget\r\n")
-      append("USN: uuid:$deviceUuid::$DIAL_SERVICE_TYPE\r\n")
+      append("USN: $usn\r\n")
       append("BOOTID.UPNP.ORG: 1\r\n")
       append("CONFIGID.UPNP.ORG: 1\r\n")
       append("\r\n")
@@ -243,20 +284,21 @@ class SsdpResponder(
     socket = null
     try {
       val group = InetAddress.getByName(SSDP_MULTICAST_ADDRESS)
-      val netIf = boundNetworkInterface
-      if (netIf != null) {
-        activeSocket.leaveGroup(InetSocketAddress(group, SSDP_PORT), netIf)
+      val groupAddr = InetSocketAddress(group, SSDP_PORT)
+      if (joinedInterfaces.isNotEmpty()) {
+        for (iface in joinedInterfaces) {
+          runCatching { activeSocket.leaveGroup(groupAddr, iface) }
+        }
       } else {
         @Suppress("DEPRECATION")
-        activeSocket.leaveGroup(group)
+        runCatching { activeSocket.leaveGroup(group) }
       }
     } catch (_: Exception) {
-      // Ignore during cleanup
     }
+    joinedInterfaces.clear()
     try {
       activeSocket.close()
     } catch (_: Exception) {
-      // Ignore during cleanup
     }
   }
 }

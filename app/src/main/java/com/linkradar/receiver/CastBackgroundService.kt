@@ -44,6 +44,7 @@ class CastBackgroundService : Service() {
       listOf(
         "com.google.android.youtube.tv",
         "com.google.android.youtube",
+        "com.teamsmart.videomanager.tv",
         "com.liskovsoft.smarttubetv.beta",
         "com.liskovsoft.smarttubetv",
       )
@@ -71,7 +72,7 @@ class CastBackgroundService : Service() {
       return START_NOT_STICKY
     }
 
-    val localIp = NetworkUtils.resolveLocalIpv4Address()
+    val localIp = NetworkUtils.resolveLocalIpv4Address(applicationContext)
     promoteToForeground(localIp)
 
     if (!isStarted) {
@@ -178,9 +179,9 @@ class CastBackgroundService : Service() {
         port = DialHttpServer.DEFAULT_PORT,
         deviceUuid = deviceUuid,
         friendlyName = getString(R.string.app_name),
-        localIpProvider = { NetworkUtils.resolveLocalIpv4Address() },
-        onYouTubeCastRequest = { videoId, startSeconds ->
-          mainHandler.post { launchYouTubeInForeground(videoId, startSeconds) }
+        localIpProvider = { NetworkUtils.resolveLocalIpv4Address(applicationContext) },
+        onYouTubeCastRequest = { request ->
+          mainHandler.post { launchYouTubeInForeground(request) }
         },
       )
 
@@ -204,48 +205,74 @@ class CastBackgroundService : Service() {
       SsdpResponder(
         deviceUuid = deviceUuid,
         httpPort = DialHttpServer.DEFAULT_PORT,
-        localIpProvider = { NetworkUtils.resolveLocalIpv4Address() },
+        context = applicationContext,
+        localIpProvider = { NetworkUtils.resolveLocalIpv4Address(applicationContext) },
       )
     responder.start(serviceScope)
     ssdpResponder = responder
   }
 
-  private fun launchYouTubeInForeground(videoId: String, startSeconds: Int) {
-    val youtubeUri =
-      Uri.parse(
-        buildString {
-          append("https://www.youtube.com/watch?v=").append(videoId)
-          if (startSeconds > 0) {
-            append("&t=").append(startSeconds).append("s")
+  private fun launchYouTubeInForeground(request: YouTubeDialLaunchRequest) {
+    val resolvedPackage = findInstalledYouTubePackage()
+    val targetLabel = request.videoId ?: request.pairingCode ?: "YouTube App"
+
+    val launchIntent =
+      when {
+        request.videoId != null -> {
+          val watchUrl =
+            buildString {
+              append("https://www.youtube.com/watch?v=").append(request.videoId)
+              if (request.startSeconds > 0) {
+                append("&t=").append(request.startSeconds).append("s")
+              }
+            }
+          Intent(Intent.ACTION_VIEW, Uri.parse(watchUrl)).apply {
+            if (resolvedPackage != null) {
+              setPackage(resolvedPackage)
+            }
+            putExtra(Intent.EXTRA_TEXT, watchUrl)
           }
         }
-      )
 
-    val resolvedPackage = findInstalledYouTubePackage()
-    val launchIntent =
-      Intent(Intent.ACTION_VIEW, youtubeUri).apply {
+        request.pairingCode != null -> {
+          val pairingUri =
+            Uri.parse("https://www.youtube.com/tv?pairingCode=${Uri.encode(request.pairingCode)}")
+          Intent(Intent.ACTION_VIEW, pairingUri).apply {
+            if (resolvedPackage != null) {
+              setPackage(resolvedPackage)
+            }
+            putExtra("pairingCode", request.pairingCode)
+          }
+        }
+
+        else -> {
+          val launchByPkg =
+            resolvedPackage?.let { pkg ->
+              packageManager.getLeanbackLaunchIntentForPackage(pkg)
+                ?: packageManager.getLaunchIntentForPackage(pkg)
+            }
+          launchByPkg ?: Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com"))
+        }
+      }.apply {
         addFlags(
           Intent.FLAG_ACTIVITY_NEW_TASK or
             Intent.FLAG_ACTIVITY_CLEAR_TOP or
-            Intent.FLAG_ACTIVITY_SINGLE_TOP
+            Intent.FLAG_ACTIVITY_SINGLE_TOP,
         )
-        if (resolvedPackage != null) {
-          setPackage(resolvedPackage)
-        }
       }
 
     try {
       startActivity(launchIntent)
-      val targetLabel = resolvedPackage ?: "default handler"
-      ReceiverTelemetry.recordCastLaunch(videoId, "Launched via $targetLabel")
+      val pkgLabel = resolvedPackage ?: "default handler"
+      ReceiverTelemetry.recordCastLaunch(targetLabel, "Launched via $pkgLabel")
     } catch (e: ActivityNotFoundException) {
       Log.w(TAG, "No activity available to handle YouTube intent", e)
-      ReceiverTelemetry.recordCastLaunch(videoId, "No YouTube player installed on device")
+      ReceiverTelemetry.recordCastLaunch(targetLabel, "No YouTube player installed on device")
     } catch (e: SecurityException) {
       Log.e(TAG, "Background activity launch blocked by OS policy", e)
       ReceiverTelemetry.recordCastLaunch(
-        videoId,
-        "Launch blocked — grant Overlay permission for background launch",
+        targetLabel,
+        "Launch blocked — grant Overlay permission via Settings or ADB",
       )
     } catch (e: Exception) {
       Log.e(TAG, "Unexpected error launching YouTube", e)
@@ -258,7 +285,10 @@ class CastBackgroundService : Service() {
     for (pkg in YOUTUBE_TV_PACKAGES) {
       val probe = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
       probe.setPackage(pkg)
-      if (probe.resolveActivity(pm) != null) {
+      if (probe.resolveActivity(pm) != null ||
+        pm.getLeanbackLaunchIntentForPackage(pkg) != null ||
+        pm.getLaunchIntentForPackage(pkg) != null
+      ) {
         return pkg
       }
     }
